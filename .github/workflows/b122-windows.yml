@@ -64,9 +64,13 @@ jobs:
       - name: Verify generated documentation and the complete manual PDF
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           python .\scripts\generate_b122_documentation.py --check
+          if ($LASTEXITCODE -ne 0) { throw 'Generated documentation verification failed.' }
           python .\scripts\generate_b122_legends.py --check
+          if ($LASTEXITCODE -ne 0) { throw 'Generated legend verification failed.' }
           python -m pytest .\docs\tests\test_b122_documentation.py -q
+          if ($LASTEXITCODE -ne 0) { throw 'Documentation CLI verification failed.' }
 
       - name: Fetch and verify the official portable Node runtime
         shell: pwsh
