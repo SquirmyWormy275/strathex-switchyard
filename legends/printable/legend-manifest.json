@@ -2,7 +2,7 @@
   "schema": "sxsy-b122-legend-manifest/v1",
   "sourceSchema": "sxsy-b122-control-map/v1",
   "sourceProtocolVersion": 1,
-  "sourceManifestSha256": "e1418a21b9e189c5cca19c3339c313e16e107032420e31fc90de304c9b0c31f5",
+  "sourceManifestSha256": "9a6c7fe24b1c4d0be68a926c16b9b10d0addc3ae0f4d5cd9e36887d127abb534",
   "physicalPositionStatus": "unassigned-within-bank",
   "controls": [
     {

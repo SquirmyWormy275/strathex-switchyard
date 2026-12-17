@@ -27,6 +27,41 @@ evidence chooses a project license, resolves third-party redistribution and
 trademark questions, or authorizes a public distribution. Those decisions
 remain separate maintainer and legal work.
 
+## Interrupted result publication
+
+After a broker committed an effect, the old dispatcher wrote the receipt,
+audit and terminal operation separately. In a temporary journal on Linux
+with Node 24.14.0, failing the second or third seal left a passing receipt
+visible after restart. Both cases failed against `d8af735`.
+
+The [operation coordinator](../packages/control-plane/src/operations.ts)
+now rechecks the parent and children under the journal writer lock. The
+[receipt ledger](../packages/control-plane/src/receipts.ts) stages the
+receipt and final audit in the same transaction as the terminal state.
+A failed seal leaves the previously committed operation available for
+reconciliation. No broker effect is retried by the publication code.
+
+Older journals can still end after issuance or after the audit. Passing
+dispatch receipts stay hidden until the matching operation and completed
+audit are present. Exact recovery preserves the original creation and
+expiry times. Invalidating a receipt also invalidates a cached copy.
+
+Run the [fault-injection suite](../packages/control-plane/test/result-publication.test.ts)
+from the root using the pinned Node toolchain.
+
+```sh
+npm ci --ignore-scripts
+npm run typecheck
+node --experimental-transform-types --test packages/control-plane/test/result-publication.test.ts
+```
+
+Seven tests exercise each failed seal, competing writers, interrupted older
+journals, a committed effect with incomplete evidence, and conflicts between
+stores or audit records. They use a fixture authenticator with the real
+file-backed store. They provide local regression evidence for gates 4, 16
+and 24. [All 27 gates](acceptance-gates.md) remain **NOT ACCEPTED**.
+These tests make no hardware, provider, OS power-loss or production claim.
+
 ## Ordinary software residual closure
 
 The nine previously recorded repository-owned gaps are closed in source and
