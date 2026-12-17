@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { CommandStatus, EffectDisposition, OperationRecord, OperationState, ReceiptResult } from "./contracts.ts";
 import { redactText } from "./redaction.ts";
-import { ReceiptLedger } from "./receipts.ts";
+import { dispatchAuditId, dispatchReceiptId, ReceiptLedger } from "./receipts.ts";
 import { jsonClone, sha256, stableJson, type JournalEntry, type JsonStoreTransaction, ProtectedJsonStore } from "./store.ts";
 
 export interface OperationStart {
@@ -368,6 +368,61 @@ export class OperationSagaStore {
       };
       await transaction.append<OperationSavedEvent>("operation.updated", { operation: next });
       return cloneOperation(next);
+    });
+  }
+
+  /**
+   * A side effect can already be durable at this point. Publish the receipt,
+   * final audit and terminal state in one replacement of the same journal.
+   * Always re-read under the writer lock, including after bootstrap recovery.
+   */
+  async recordTerminalResult(id: string, result: DurableOperationResult, receipts: ReceiptLedger): Promise<{ readonly receiptId?: string }> {
+    return this.store.transaction(async (transaction) => {
+      const operations = operationMap(await transaction.readEntries());
+      const operation = operations.get(id);
+      if (!operation || operation.action !== result.action ||
+          (result.targetSnapshotId && operation.targetSnapshotId !== result.targetSnapshotId)) {
+        throw new OperationSagaError("A final result requires its original operation, action and target.");
+      }
+      if (isTerminal(operation.state)) return {};
+      if (!isFinalCommandStatus(result.status)) throw new OperationSagaError("A terminal operation requires a final command status.");
+      assertChildrenTerminal(operations, operation);
+      const committed = result.status === "completed" || result.effectDisposition === "committed";
+      const state = committed ? "recorded" : result.status === "cancelled" ? "cancelled" : "failed";
+      if (!permitsTransition(operation.state, state)) {
+        throw new OperationSagaError(`Cannot publish ${result.status} from ${operation.state} for ${id}; reconciliation is required.`);
+      }
+      const receiptId = await receipts.stageResult(this.store, transaction, {
+        id: dispatchAuditId(id, result.status),
+        action: result.action,
+        status: result.status,
+        operationId: id,
+        ...(result.targetSnapshotId ? { targetSnapshotId: result.targetSnapshotId } : {}),
+        detail: result.summary
+      }, result.targetSnapshotId && result.policyVersion && result.evidenceDigest && result.toolVersions ? {
+        id: dispatchReceiptId(id, result.action, result.targetSnapshotId),
+        operationId: id,
+        action: result.action,
+        targetSnapshotId: result.targetSnapshotId,
+        ...(result.authorityId ? { authorityId: result.authorityId } : {}),
+        result: receiptResultFor(result.status),
+        completeness: result.status === "incomplete" ? "incomplete" : "complete",
+        evidenceDigest: result.evidenceDigest,
+        policyVersion: result.policyVersion,
+        toolVersions: result.toolVersions,
+        ...(result.expiresAt ? { expiresAt: result.expiresAt } : {})
+      } : undefined);
+      const next: OperationRecord = {
+        ...operation, state, updatedAt: this.clock(),
+        details: {
+          ...operation.details, commandStatus: result.status,
+          ...(result.effectDisposition === "committed" ? { effectDisposition: "committed" } : {}),
+          ...(result.effectDisposition === "committed" && result.status !== "completed" ? { noReplay: "true" } : {}),
+          ...(receiptId ? { receiptId } : {})
+        }
+      };
+      await transaction.append<OperationSavedEvent>("operation.updated", { operation: next });
+      return receiptId ? { receiptId } : {};
     });
   }
 
@@ -955,7 +1010,7 @@ export class DurableOperationCoordinator {
       await this.operations.advance(operation.id, "cancelling", { cancellationReason: reason });
     }
     await this.receipts.audit({
-      id: auditId(operation.id, "cancelling"),
+      id: dispatchAuditId(operation.id, "cancelling"),
       action: operation.action,
       status: "cancelling",
       operationId: operation.id,
@@ -979,84 +1034,26 @@ export class DurableOperationCoordinator {
 
     if (result.status === "running") {
       await this.markExecuting(lease);
-      await this.receipts.audit({ id: auditId(operation.id, "running"), action: result.action, status: "running", operationId: operation.id, ...(result.targetSnapshotId ? { targetSnapshotId: result.targetSnapshotId } : {}), detail: result.summary });
+      await this.receipts.audit({ id: dispatchAuditId(operation.id, "running"), action: result.action, status: "running", operationId: operation.id, ...(result.targetSnapshotId ? { targetSnapshotId: result.targetSnapshotId } : {}), detail: result.summary });
       return {};
     }
     if (["queued", "awaiting_input", "awaiting_confirmation"].includes(result.status)) {
-      await this.receipts.audit({ id: auditId(operation.id, result.status), action: result.action, status: result.status, operationId: operation.id, ...(result.targetSnapshotId ? { targetSnapshotId: result.targetSnapshotId } : {}), detail: result.summary });
+      await this.receipts.audit({ id: dispatchAuditId(operation.id, result.status), action: result.action, status: result.status, operationId: operation.id, ...(result.targetSnapshotId ? { targetSnapshotId: result.targetSnapshotId } : {}), detail: result.summary });
       return {};
     }
     if (!isFinalCommandStatus(result.status)) {
       throw new OperationSagaError(`Unsupported command status for durable operation: ${result.status}`);
     }
-    let receiptId: string | undefined;
     if (result.status === "completed" || result.effectDisposition === "committed") {
       await this.markExternalCommitted(lease, { commandStatus: result.status });
-      operation = await this.requireOperation(lease.operationId);
     } else if (result.status === "cancelled") {
       await this.markExecuting(lease);
       operation = await this.requireOperation(lease.operationId);
       if (operation.state === "executing") await this.operations.advance(operation.id, "cancelling", { commandStatus: result.status });
-      operation = await this.requireOperation(lease.operationId);
-    } else if (operation.state === "prepared" || operation.state === "executing") {
+    } else if (operation.state === "prepared") {
       await this.markExecuting(lease);
-      operation = await this.requireOperation(lease.operationId);
     }
-
-    // Never issue a pass/fail receipt or final audit while a composite child is
-    // unresolved. The terminal transition repeats this check, but doing it
-    // here prevents a fresh gate-bearing receipt from outliving a failed
-    // parent-recording attempt.
-    await this.operations.assertChildrenTerminal(operation.id);
-
-    if (result.targetSnapshotId && result.policyVersion && result.evidenceDigest && result.toolVersions) {
-      const deterministicReceiptId = receiptIdFor(operation.id, result.action, result.targetSnapshotId);
-      const existing = await this.receipts.get(deterministicReceiptId);
-      if (existing) {
-        if (existing.operationId !== operation.id || existing.action !== result.action || existing.targetSnapshotId !== result.targetSnapshotId) {
-          throw new OperationSagaError("A durable receipt ID is already bound to different operation evidence.");
-        }
-        receiptId = existing.id;
-      } else {
-        const receipt = await this.receipts.issue({
-          id: deterministicReceiptId,
-          operationId: operation.id,
-          action: result.action,
-          targetSnapshotId: result.targetSnapshotId,
-          ...(result.authorityId ? { authorityId: result.authorityId } : {}),
-          result: receiptResultFor(result.status),
-          completeness: result.status === "incomplete" ? "incomplete" : "complete",
-          evidenceDigest: result.evidenceDigest,
-          policyVersion: result.policyVersion,
-          toolVersions: result.toolVersions,
-          ...(result.expiresAt ? { expiresAt: result.expiresAt } : {})
-        });
-        receiptId = receipt.id;
-      }
-    }
-    await this.receipts.audit({
-      id: auditId(operation.id, result.status),
-      action: result.action,
-      status: result.status,
-      operationId: operation.id,
-      ...(result.targetSnapshotId ? { targetSnapshotId: result.targetSnapshotId } : {}),
-      detail: result.summary
-    });
-
-    operation = await this.requireOperation(lease.operationId);
-    if ((result.status === "completed" || result.effectDisposition === "committed") && operation.state === "external_committed") {
-      await this.operations.advance(operation.id, "recorded", {
-        commandStatus: result.status,
-        ...(result.effectDisposition === "committed" ? { effectDisposition: "committed" } : {}),
-        ...(result.effectDisposition === "committed" && result.status !== "completed" ? { noReplay: "true" } : {}),
-        ...(receiptId ? { receiptId } : {})
-      });
-    } else if (result.status === "cancelled" && operation.state === "cancelling") {
-      await this.operations.advance(operation.id, "cancelled", { commandStatus: result.status });
-    } else if (result.status !== "completed" && operation.state !== "external_committed") {
-      await this.operations.advance(operation.id, "failed", { commandStatus: result.status, ...(receiptId ? { receiptId } : {}) });
-    }
-    return receiptId ? { receiptId } : {};
+    return this.operations.recordTerminalResult(lease.operationId, result, this.receipts);
   }
 
   /** Required by dispatch; terminal calls are idempotent after recordResult. */
@@ -1068,7 +1065,7 @@ export class DurableOperationCoordinator {
     // reviewed request can claim a fresh generation after restart.
     if (["awaiting_input", "awaiting_confirmation"].includes(status)) {
       await this.receipts.audit({
-        id: auditId(operation.id, `${status}:abandoned`),
+        id: dispatchAuditId(operation.id, `${status}:abandoned`),
         action: operation.action,
         status,
         operationId: operation.id,
@@ -1107,12 +1104,4 @@ export class DurableOperationCoordinator {
     if (!operation) throw new OperationSagaError(`Unknown durable dispatch operation: ${id}`);
     return operation;
   }
-}
-
-function receiptIdFor(operationId: string, action: string, targetSnapshotId: string): string {
-  return `receipt:${sha256(stableJson({ operationId, action, targetSnapshotId })).slice(0, 32)}`;
-}
-
-function auditId(operationId: string, status: string): string {
-  return `audit:${operationId}:${status}`;
 }

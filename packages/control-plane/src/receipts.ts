@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import type { AuditEvent, CommandStatus, ProtectedReceipt, ReceiptResult } from "./contracts.ts";
+import type { AuditEvent, CommandStatus, OperationRecord, ProtectedReceipt, ReceiptResult } from "./contracts.ts";
 import { redactText, untrustedSummary } from "./redaction.ts";
-import { jsonClone, type JournalEntry, ProtectedJsonStore } from "./store.ts";
+import { jsonClone, sha256, stableJson, type JournalEntry, type JsonStoreTransaction, ProtectedJsonStore } from "./store.ts";
 
 export interface ReceiptIssue {
   readonly id?: string;
@@ -112,6 +112,45 @@ function receiptEntries(entries: readonly JournalEntry<unknown>[]): Map<string, 
   return receipts;
 }
 
+export function dispatchAuditId(operationId: string, status: string): string {
+  return `audit:${operationId}:${status}`;
+}
+
+export function dispatchReceiptId(operationId: string, action: string, targetSnapshotId: string): string {
+  return `receipt:${sha256(stableJson({ operationId, action, targetSnapshotId })).slice(0, 32)}`;
+}
+
+/** A valid old journal can end between receipt issuance and result publication. */
+function publishedReceipts(entries: readonly JournalEntry<unknown>[]) {
+  const receipts = receiptEntries(entries);
+  const operations = new Map<string, OperationRecord>();
+  const completed = new Map<string, AuditEvent>();
+  for (const entry of entries) {
+    if (entry.kind === "operation.created" || entry.kind === "operation.updated") {
+      const { operation } = entry.payload as { operation: OperationRecord };
+      operations.set(operation.id, operation);
+    } else if (entry.kind === "audit.recorded") {
+      const { audit } = entry.payload as AuditRecordedEvent;
+      if (audit.operationId && audit.status === "completed" && audit.id === dispatchAuditId(audit.operationId, audit.status)) {
+        completed.set(audit.operationId, audit);
+      }
+    }
+  }
+  for (const [id, { entry }] of receipts) {
+    const { operationId, action, targetSnapshotId, result } = entry.payload.receipt;
+    // Standalone evidence and non-passing observations keep their existing semantics.
+    if (result !== "passed" || id !== dispatchReceiptId(operationId, action, targetSnapshotId)) continue;
+    const operation = operations.get(operationId);
+    const audit = completed.get(operationId);
+    if (operation?.state !== "recorded" || operation.details.commandStatus !== "completed" ||
+        operation.details.receiptId !== id || operation.action !== action || operation.targetSnapshotId !== targetSnapshotId ||
+        audit?.action !== action || audit.targetSnapshotId !== targetSnapshotId) {
+      receipts.delete(id);
+    }
+  }
+  return receipts;
+}
+
 /**
  * Writes gate-bearing receipts and sanitized audit records into the host-owned
  * journal. Receipts are reconstructed from the journal's immutable chain;
@@ -129,6 +168,10 @@ export class ReceiptLedger {
   }
 
   async issue(input: ReceiptIssue): Promise<ProtectedReceipt> {
+    return this.store.transaction((transaction) => this.issueWithin(transaction, input));
+  }
+
+  private async issueWithin(transaction: JsonStoreTransaction, input: ReceiptIssue, allowExactReplay = false): Promise<ProtectedReceipt> {
     const createdAt = this.clock();
     const receipt: ReceiptBody = {
       id: nonEmpty(input.id ?? this.idFactory(), "receipt id"),
@@ -144,18 +187,29 @@ export class ReceiptLedger {
       createdAt,
       ...(input.expiresAt ? { expiresAt: validTimestamp(input.expiresAt, "expiresAt") } : {})
     };
+    const existing = receiptEntries(await transaction.readEntries()).get(receipt.id);
+    if (existing) {
+      // Older journals may have stopped after issuing a receipt. Only the
+      // same evidence can complete that interrupted operation.
+      const original = existing.entry.payload.receipt;
+      if (allowExactReplay && !existing.invalidatedBy &&
+          stableJson(original) === stableJson({ ...receipt, createdAt: original.createdAt })) {
+        return receiptFromEntry(existing.entry);
+      }
+      throw new ReceiptLedgerError(`Receipt id already exists: ${receipt.id}`);
+    }
     if (receipt.expiresAt && Date.parse(receipt.expiresAt) <= Date.parse(createdAt)) {
       throw new ReceiptLedgerError("Receipt expiry must be later than its creation time.");
     }
-    return this.store.transaction(async (transaction) => {
-      const existing = receiptEntries(await transaction.readEntries());
-      if (existing.has(receipt.id)) throw new ReceiptLedgerError(`Receipt id already exists: ${receipt.id}`);
-      const entry = await transaction.append<ReceiptIssuedEvent>("receipt.issued", { receipt });
-      return receiptFromEntry(entry);
-    });
+    const entry = await transaction.append<ReceiptIssuedEvent>("receipt.issued", { receipt });
+    return receiptFromEntry(entry);
   }
 
   async audit(input: AuditInput): Promise<ChainedAuditEvent> {
+    return this.store.transaction((transaction) => this.auditWithin(transaction, input));
+  }
+
+  private async auditWithin(transaction: JsonStoreTransaction, input: AuditInput, requireExactReplay = false): Promise<ChainedAuditEvent> {
     const audit: AuditEvent = {
       id: nonEmpty(input.id ?? this.idFactory(), "audit id"),
       action: nonEmpty(input.action, "action"),
@@ -165,13 +219,27 @@ export class ReceiptLedger {
       at: validTimestamp(input.at ?? this.clock(), "audit timestamp"),
       detail: untrustedSummary(redactText(nonEmpty(input.detail, "detail")))
     };
-    return this.store.transaction(async (transaction) => {
-      const existing = (await transaction.readEntries<AuditRecordedEvent>())
-        .find((entry) => entry.kind === "audit.recorded" && entry.payload?.audit?.id === audit.id);
-      if (existing) return chainedAudit(existing);
-      const entry = await transaction.append<AuditRecordedEvent>("audit.recorded", { audit });
-      return chainedAudit(entry);
-    });
+    const existing = (await transaction.readEntries<AuditRecordedEvent>())
+      .find((entry) => entry.kind === "audit.recorded" && entry.payload?.audit?.id === audit.id);
+    if (existing) {
+      const prior = existing.payload.audit;
+      if (requireExactReplay && stableJson(prior) !== stableJson({ ...audit, at: prior.at })) {
+        throw new ReceiptLedgerError("Audit id is already bound to a different operation result.");
+      }
+      return chainedAudit(existing);
+    }
+    const entry = await transaction.append<AuditRecordedEvent>("audit.recorded", { audit });
+    return chainedAudit(entry);
+  }
+
+  /** Stage the dispatch evidence inside the operation journal's transaction. */
+  async stageResult(
+    store: ProtectedJsonStore, transaction: JsonStoreTransaction, audit: AuditInput, receipt?: ReceiptIssue
+  ): Promise<string | undefined> {
+    if (this.store !== store) throw new ReceiptLedgerError("Dispatch evidence requires the same protected operation journal.");
+    const issued = receipt ? await this.issueWithin(transaction, receipt, true) : undefined;
+    await this.auditWithin(transaction, audit, true);
+    return issued?.id;
   }
 
   async invalidate(receiptId: string, invalidatedBy: string): Promise<void> {
@@ -188,13 +256,13 @@ export class ReceiptLedger {
   }
 
   async get(receiptId: string): Promise<ProtectedReceipt | undefined> {
-    const receipts = receiptEntries(await this.store.readEntries());
+    const receipts = publishedReceipts(await this.store.readEntries());
     const found = receipts.get(receiptId);
     return found ? receiptFromEntry(found.entry, found.invalidatedBy) : undefined;
   }
 
   async list(): Promise<readonly ProtectedReceipt[]> {
-    const receipts = receiptEntries(await this.store.readEntries());
+    const receipts = publishedReceipts(await this.store.readEntries());
     return [...receipts.values()].map(({ entry, invalidatedBy }) => receiptFromEntry(entry, invalidatedBy));
   }
 
@@ -203,7 +271,8 @@ export class ReceiptLedger {
     if (receipt.result !== "passed" || receipt.completeness !== "complete") return false;
     if (receipt.invalidatedBy || receipt.targetSnapshotId !== targetSnapshotId) return false;
     if (receipt.expiresAt && Date.parse(receipt.expiresAt) <= Date.parse(now)) return false;
-    return true;
+    const current = await this.get(receipt.id);
+    return !!current && stableJson(current) === stableJson(receipt);
   }
 
   async audits(): Promise<readonly ChainedAuditEvent[]> {

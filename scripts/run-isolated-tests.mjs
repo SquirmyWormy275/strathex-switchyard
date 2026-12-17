@@ -25,7 +25,7 @@ const controlPlaneTests = [
   "acceptance-evidence", "adapters", "automation-operation-manifest", "automation-proposal-protocol", "automation-protocol", "brokers", "budgets", "checkpoints",
   "child-saga-recovery", "command-catalog", "confirmations", "containment",
   "containment-incidents", "context-council", "dispatch", "durable-containment", "git-inspector",
-  "host-path", "policy", "reanchor", "recipes", "redaction", "runtime", "session-authority",
+  "host-path", "policy", "reanchor", "recipes", "redaction", "result-publication", "runtime", "session-authority",
   "snapshot-ledger", "snapshot-operations", "snapshot-resolver", "store-receipts",
   "voice", "workflow-artifacts"
 ].map((name) => ({ file: `packages/control-plane/test/${name}.test.ts` }));
