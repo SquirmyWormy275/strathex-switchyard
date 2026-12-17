@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, realpath, rm } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { mkdtemp, readlink, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -16,37 +17,147 @@ function request(root: string) {
   };
 }
 
-test("Linux isolation proves a deny-network Bubblewrap namespace bound to the exact repository", async (context) => {
-  const root = await mkdtemp(join(tmpdir(), "sxsy-linux-bwrap-"));
-  context.after(async () => rm(root, { recursive: true, force: true }));
-  await mkdir(join(root, ".git"));
+for (const profile of ["full_sandbox", "rebuild_full_sandbox", "quarantine"] as const) {
+  test("a short-lived marker cannot complete " + profile, async (context) => {
+    const root = await mkdtemp(join(tmpdir(), "sxsy-no-sandbox-"));
+    context.after(() => rm(root, { recursive: true, force: true }));
+    const base = request(await realpath(root));
+    const bound = { ...base, action: profile, profile, permit: { ...base.permit, action: profile } };
+    let calls = 0;
+    const runtime = new LinuxBubblewrapIsolationRuntime({ runner: async () => {
+      calls++;
+      return { exitCode: 0, stdout: "sxsy-b122-linux-sandbox-ok\n", stderr: "" };
+    } });
+    const result = await runtime.start(bound);
+    assert.equal(result.status, "unavailable");
+    assert.equal(result.effectDisposition, "not_started");
+    assert.equal(result.data, undefined);
+    assert.equal(calls, 0);
+    for (const permit of [undefined, { ...bound.permit, expiresAt: "malformed" },
+        { ...bound.permit, expiresAt: new Date(0).toISOString() },
+        { ...bound.permit, action: "venv" as const },
+        { ...bound.permit, operationId: "another-operation" },
+        { ...bound.permit, targetSnapshotId: "another-target" }]) {
+      const blocked = await runtime.start({ ...bound, permit });
+      assert.equal(blocked.status, "blocked");
+      assert.equal(blocked.effectDisposition, "not_started");
+    }
+    const wrongProfile = profile === "quarantine" ? "full_sandbox" : "quarantine";
+    assert.equal((await runtime.start({ ...bound, profile: wrongProfile })).status, "blocked");
+    assert.equal(calls, 0);
+  });
+}
+
+const marker = "sxsy-b122-linux-sandbox-ok\n";
+
+async function diagnosticArgs(root: string) {
   const calls: Parameters<BubblewrapProbeRunner>[0][] = [];
-  const runner: BubblewrapProbeRunner = async (input) => { calls.push(input); return { exitCode: 0, stdout: "sxsy-b122-linux-sandbox-ok\n", stderr: "" }; };
-  const runtime = new LinuxBubblewrapIsolationRuntime({ executable: "/usr/bin/bwrap", runner });
-  const outcome = await runtime.start(request(await realpath(root)));
-  assert.equal(outcome.status, "completed");
+  const runner: BubblewrapProbeRunner = async (input) => {
+    calls.push(input);
+    return { exitCode: 0, stdout: marker, stderr: "" };
+  };
+  const runtime = new LinuxBubblewrapIsolationRuntime({ runner });
+  assert.equal(await runtime.probeCapability(root), "marker_observed");
   assert.equal(calls.length, 1);
-  assert.ok(calls[0]!.args.includes("--unshare-net"));
-  assert.ok(calls[0]!.args.includes("--die-with-parent"));
-  assert.ok(calls[0]!.args.includes(await realpath(root)));
+  return calls[0]!;
+}
+
+test("the host diagnostic has a fixed executable, read-only mounts and one exact payload", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "sxsy diagnostic-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const canonical = await realpath(root);
+  const probe = await diagnosticArgs(canonical);
+  assert.equal(probe.executable, "/usr/bin/bwrap");
+  assert.equal(probe.timeoutMs, 10_000);
+  assert.deepEqual(probe.args, [
+    "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try", "--unshare-net",
+    "--die-with-parent", "--new-session", "--clearenv", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+    "--ro-bind", "/usr", "/usr", "--ro-bind", "/bin", "/bin", "--ro-bind", "/lib", "/lib",
+    "--ro-bind-try", "/lib64/ld-linux-x86-64.so.2", "/lib64/ld-linux-x86-64.so.2",
+    "--ro-bind", "/etc", "/etc", "--ro-bind", canonical, "/workspace", "--chdir", "/workspace",
+    "/usr/bin/printf", marker
+  ]);
+  assert.throws(() => new LinuxBubblewrapIsolationRuntime({ executable: "/tmp/bwrap" }), /fixed/);
 });
 
-test("Linux isolation fails closed when Bubblewrap is absent or the target changes", async (context) => {
-  const root = await mkdtemp(join(tmpdir(), "sxsy-linux-bwrap-"));
-  context.after(async () => rm(root, { recursive: true, force: true }));
-  const canonicalRoot = await realpath(root);
-  const unavailable = new LinuxBubblewrapIsolationRuntime({ executable: "/usr/bin/bwrap", runner: async () => { throw new Error("ENOENT"); } });
-  assert.equal((await unavailable.start(request(canonicalRoot))).status, "unavailable");
-  const changed = new LinuxBubblewrapIsolationRuntime({ executable: "/usr/bin/bwrap", canonicalize: async () => `${root}-changed`, runner: async () => ({ exitCode: 0, stdout: "sxsy-b122-linux-sandbox-ok\n", stderr: "" }) });
-  assert.equal((await changed.start(request(root))).status, "blocked");
+test("neither a replaced target nor a failed canonicalization launches a diagnostic", async () => {
+  let calls = 0;
+  for (const changeAt of [1, 2]) {
+    for (const absent of [true, false]) {
+      let checks = 0;
+      const runtime = new LinuxBubblewrapIsolationRuntime({
+        canonicalize: async (path) => {
+          if (++checks !== changeAt) return path;
+          if (absent) throw new Error("disappeared");
+          return path + "-changed";
+        },
+        runner: async () => { calls++; return { exitCode: 0, stdout: marker, stderr: "" }; }
+      });
+      assert.equal(await runtime.probeCapability("/fixture"), "target_rejected");
+      assert.equal(checks, changeAt);
+    }
+  }
+  assert.equal(calls, 0);
 });
 
-test("installed Bubblewrap creates the real deny-network namespace", { skip: process.platform !== "linux" }, async (context) => {
-  const root = await mkdtemp(join(tmpdir(), "sxsy-linux-bwrap-real-"));
-  context.after(async () => rm(root, { recursive: true, force: true }));
-  const runtime = new LinuxBubblewrapIsolationRuntime();
-  const outcome = await runtime.start(request(await realpath(root)));
-  if (outcome.status === "unavailable") { context.skip(outcome.summary); return; }
-  assert.equal(outcome.status, "completed", outcome.summary);
-  assert.deepEqual(outcome.data, { backend: "bubblewrap", network: "deny", repository: "read-only", profile: "full_sandbox" });
+test("a missing host is distinct from a broken runtime or contaminated marker", async () => {
+  const check = (runner: BubblewrapProbeRunner) =>
+    new LinuxBubblewrapIsolationRuntime({ canonicalize: async (path) => path, runner }).probeCapability("/fixture");
+  assert.equal(await check(async () => { throw Object.assign(new Error("absent"), { code: "ENOENT" }); }), "host_unavailable");
+  assert.equal(await check(async () => { throw new Error("timeout"); }), "probe_failed");
+  assert.equal(await check(async () => ({ exitCode: 1, stdout: "", stderr: "bwrap: setting up uid map: Permission denied\n" })), "host_unavailable");
+  for (const result of [
+    { exitCode: 0, stdout: marker, stderr: "warning" },
+    { exitCode: 0, stdout: marker + marker, stderr: "" },
+    { exitCode: 0, stdout: "", stderr: "" },
+    { exitCode: 1, stdout: marker, stderr: "" },
+    { exitCode: 1, stdout: "", stderr: "bwrap: execvp /usr/bin/printf: No such file or directory\n" }
+  ]) assert.equal(await check(async () => result), "probe_failed");
+});
+
+test("installed Bubblewrap runs the marker and independent read-only namespace checks", {
+  skip: process.platform !== "linux"
+}, async (context) => {
+  const temp = await mkdtemp(join(tmpdir(), "sxsy-linux-bwrap-real-"));
+  context.after(() => rm(temp, { recursive: true, force: true }));
+  const root = await realpath(temp);
+  const source = join(root, "bound");
+  await writeFile(source, "fixture", { flag: "wx" });
+  const result = await new LinuxBubblewrapIsolationRuntime().probeCapability(root);
+  if (result === "host_unavailable" && process.env.SXSY_REQUIRE_BWRAP !== "1") {
+    context.skip("Bubblewrap is absent or the host denied namespace creation");
+    return;
+  }
+  assert.equal(result, "marker_observed");
+
+  // Test-only observations in separate short-lived namespaces with the same
+  // arguments. Never infer a live sandbox or network filtering from a marker.
+  const { executable, args } = await diagnosticArgs(root);
+  assert.deepEqual(args.slice(-2), ["/usr/bin/printf", marker]);
+  const run = (command: string, ...parameters: string[]) => {
+    const child = spawnSync(executable, [...args.slice(0, -2), command, ...parameters], {
+      shell: false, env: { PATH: "/usr/bin:/bin" }, timeout: 10_000, maxBuffer: 4096, encoding: "utf8"
+    });
+    assert.ifError(child.error);
+    return child;
+  };
+  const paths = ["net", "pid", "ipc", "uts", "user"].map((name) => "/proc/self/ns/" + name);
+  const host = await Promise.all(paths.map((path) => readlink(path)));
+  const links = run("/usr/bin/readlink", ...paths);
+  assert.equal(links.status, 0, links.stderr);
+  const observed = links.stdout.trim().split("\n");
+  assert.equal(observed.length, host.length);
+  for (const [index, value] of observed.entries()) {
+    assert.match(value, /^[a-z]+:\[\d+\]$/);
+    assert.equal(value.split(":")[0], host[index]!.split(":")[0]);
+    assert.notEqual(value, host[index]);
+  }
+  const file = await stat(source, { bigint: true });
+  const mounted = run("/usr/bin/stat", "--format=%d:%i", "/workspace/bound");
+  assert.equal(mounted.status, 0, mounted.stderr);
+  assert.equal(mounted.stdout.trim(), String(file.dev) + ":" + String(file.ino));
+  const write = run("/usr/bin/touch", "/workspace/denied");
+  assert.equal(write.status, 1);
+  assert.match(write.stderr, /Read-only file system/);
+  await assert.rejects(stat(join(root, "denied")), { code: "ENOENT" });
 });
