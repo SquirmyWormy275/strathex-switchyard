@@ -16,7 +16,7 @@ The reviewed host is a systemd-based x86-64 desktop Linux distribution with:
 
 The companion stores a random 256-bit master key in Secret Service and uses AES-256-GCM envelopes for its journal, credential references, receipts, and IPC token. The clear master key is never persisted by B122. Startup fails closed if Secret Service is absent or locked. IPC uses only a mode-`0600` Unix-domain socket below `XDG_RUNTIME_DIR/sxsy-b122`; TCP and workspace-selected endpoints do not exist.
 
-Bubblewrap is invoked only as fixed `/usr/bin/bwrap`, without a shell. Full-sandbox capability probes unshare the user, PID, IPC, UTS, cgroup, and network namespaces, mount the exact canonical repository read-only, and use disposable `/tmp`. If the binary, target identity, or namespace support changes, the command reports unavailable or blocked instead of falling back to a directory copy.
+The [one-shot Bubblewrap check](linux-software-completion-audit.md#what-the-linux-containment-test-proves) uses fixed `/usr/bin/bwrap` without a shell. It requests user, PID, IPC, UTS and network namespaces, tries cgroup isolation where available, and mounts a canonical fixture read-only with disposable `/tmp`. The process exits immediately. Full Sandbox, Rebuild Full Sandbox and Quarantine remain unavailable on Linux. A diagnostic marker cannot authorize these commands, complete an operation or produce an acceptance receipt.
 
 Repository recipes run in a private disposable execution root. Linux Python
 recipes must use `.venv/bin/python`; create the environment with copied
