@@ -122,6 +122,47 @@ Normal local commit, configured push/PR upsert, declared execution, validation, 
 
 Inside DurableMediatedExecutor, a fresh exact snapshot is written to the protected ledger before dispatch. Risky Git, environment rebuild, Council repartition, Repair Mission, and risky automation paths additionally require a trusted checkpoint-capture adapter, exact checkpoint scope assertion, and read-only verification of every recovery artifact immediately before broker dispatch. For a consequential action, governance then re-resolves and records the target again, requiring a complete snapshot with the same exact content ID immediately before budget/broker dispatch; a changed, incomplete, ignored-input-unknown, or unavailable target stops the broker. Runtime-dispatched broker classes and Plan Approval receive durable budget admission/start and an operation-ID-scoped execution control. Deadline/cancellation requests persist before an optional reviewed host controller is called; if a controller is absent or reconciliation is ambiguous, the work remains visible and non-retryable rather than being declared stopped.
 
+## Journal writers and interrupted processes
+
+An aged lock marker could belong to a suspended writer. On `d8af735`, a
+second process could remove that marker, append and receive success. The
+first writer could then replace the journal with an older view, losing the
+acknowledged entry while leaving a valid hash chain.
+
+The [store](../packages/control-plane/src/store.ts) takes a local SQLite
+writer reservation before checking the existing marker. It holds that
+reservation through journal replacement and marker cleanup. Contenders
+wait asynchronously within one timeout. An abrupt process exit releases
+the OS lock. The usual two-minute grace period still applies to a marker
+left by the exited writer.
+
+The empty `.lock.sqlite` file is permanent coordination state for Node
+24.14.0. It has no tables or application records. The authenticated journal
+stays in its original JSONL format. Keep the directory private on a local
+filesystem. Never delete, replace, rotate or separately open the guard
+while a companion is active. Stop **all** older writers before upgrading
+or rolling back. Older versions cannot participate in this reservation.
+See [Node's SQLite interface](https://nodejs.org/download/release/v24.14.0/docs/api/sqlite.html),
+[writer transactions](https://www.sqlite.org/lang_transaction.html) and
+[SQLite's file locking guidance, section 2.2](https://www.sqlite.org/howtocorrupt.html).
+
+With the pinned Node version, run the [store regressions](../packages/control-plane/test/store-receipts.test.ts)
+from the repository root.
+
+```sh
+npm ci --ignore-scripts
+npm run typecheck
+node --experimental-transform-types --test packages/control-plane/test/store-receipts.test.ts
+```
+
+The tests age only the temporary marker. They exercise competing processes,
+two store handles in one process, an abrupt exit during a staged append,
+malformed files and cleanup after refusal. An entry accepted after recovery
+must occur exactly once and link to the original hash. This local software
+evidence leaves gates 4 and 24 **NOT ACCEPTED**. It does not cover power
+loss, network filesystems, mixed-version writers, malicious file replacement,
+Windows ACL qualification or provider effects.
+
 ## Acceptance-gate audit
 
 Every gate below is **NOT ACCEPTED**. A local mechanism means only that the repository contains a testable design element related to the gate; it is not the gate's required real-world evidence. This supplements rather than mutates [acceptance-gates.md](acceptance-gates.md).

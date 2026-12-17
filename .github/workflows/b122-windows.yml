@@ -32,6 +32,14 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Verify portable process identity on Windows PowerShell
+        shell: powershell
+        run: ./scripts/test-portable-process-tree.ps1
+
+      - name: Verify portable process identity on PowerShell Core
+        shell: pwsh
+        run: ./scripts/test-portable-process-tree.ps1
+
       - name: Install the pinned Node toolchain
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
@@ -56,9 +64,13 @@ jobs:
       - name: Verify generated documentation and the complete manual PDF
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           python .\scripts\generate_b122_documentation.py --check
+          if ($LASTEXITCODE -ne 0) { throw 'Generated documentation verification failed.' }
           python .\scripts\generate_b122_legends.py --check
+          if ($LASTEXITCODE -ne 0) { throw 'Generated legend verification failed.' }
           python -m pytest .\docs\tests\test_b122_documentation.py -q
+          if ($LASTEXITCODE -ne 0) { throw 'Documentation CLI verification failed.' }
 
       - name: Fetch and verify the official portable Node runtime
         shell: pwsh

@@ -122,6 +122,8 @@ test("bootstrap never treats the hardware trigger envelope as terminal command-e
     policyVersion: "policy-1",
     targetResolver: { resolve: async () => target }
   });
+  // Recovery also reads the journal. Finish hydration before observing or removing this store.
+  await companion.endpoint.ready();
   const hardware = companion.hardwareSignals as unknown as {
     observeOperation(operationId: string): Promise<Readonly<{ settled: boolean; summary: string }>>;
   };

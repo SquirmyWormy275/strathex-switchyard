@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, mkdir, open, readFile, rename, stat, unlink } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 /** A JSON-compatible value. The protected journal intentionally rejects richer runtime objects. */
 export type JsonValue = null | boolean | number | string | readonly JsonValue[] | { readonly [key: string]: JsonValue };
@@ -137,6 +138,26 @@ function delay(milliseconds: number): Promise<void> {
   return new Promise((resolveDelay) => setTimeout(resolveDelay, milliseconds));
 }
 
+async function writerFile(path: string, requireEmpty = true) {
+  try {
+    const info = await lstat(path);
+    if (!info.isFile() || info.nlink !== 1 || (requireEmpty && info.size !== 0) ||
+        (typeof process.getuid === "function" && info.uid !== process.getuid())) {
+      throw new StoreIntegrityError("The protected journal writer guard is not a private regular file.");
+    }
+    return info;
+  } catch (error) {
+    if (!isNodeError(error, "ENOENT")) throw error;
+    return undefined;
+  }
+}
+
+async function waitForWriter(deadline: number, filePath: string): Promise<void> {
+  const remaining = deadline - performance.now();
+  if (remaining <= 0) throw new StoreBusyError(`The protected B122 store is busy: ${filePath}`);
+  await delay(Math.min(20, remaining));
+}
+
 /**
  * A small, host-owned, append-only JSONL journal. Integrity is hash chained;
  * failure to read or validate it is deliberately terminal rather than a cue to
@@ -236,40 +257,69 @@ export class ProtectedJsonStore {
     }
   }
 
+  /**
+   * The marker's age alone cannot distinguish an exited process from a
+   * paused one. Reserve an OS writer lock before inspecting or reaping it.
+   * SQLite owns every descriptor for this stable, empty local sidecar. Never
+   * unlink it or open it separately with fs, even to read its contents.
+   * The protected journal and its authenticated bytes remain JSONL.
+   */
   private async acquireFileLock() {
-    const deadline = Date.now() + this.lockTimeoutMs;
+    const deadline = performance.now() + this.lockTimeoutMs;
+    const path = `${this.lockPath}.sqlite`;
+    await writerFile(path);
+    await writerFile(`${path}-journal`, false);
+    const guard = new DatabaseSync(path, { timeout: 0, allowExtension: false });
+    try {
+      if (process.platform !== "win32") await chmod(path, 0o600);
+      while (true) {
+        try {
+          guard.exec("BEGIN IMMEDIATE");
+          break;
+        } catch (error) {
+          // SQLITE_BUSY. Do not block the event loop while a local holder
+          // finishes, or treat an I/O or integrity error as contention.
+          if (!isNodeError(error, "ERR_SQLITE_ERROR") || (error as { errcode?: number }).errcode !== 5) throw error;
+          await waitForWriter(deadline, this.filePath);
+        }
+      }
+      const marker = await this.acquireMarker(deadline);
+      return { guard, marker };
+    } catch (error) {
+      guard.close();
+      throw error;
+    }
+  }
+
+  private async acquireMarker(deadline: number) {
     while (true) {
       try {
         return await open(this.lockPath, "wx", 0o600);
       } catch (error) {
         if (!isNodeError(error, "EEXIST")) throw error;
-        try {
-          const lockStat = await stat(this.lockPath);
-          if (Date.now() - lockStat.mtimeMs > this.staleLockAgeMs) {
-            await unlink(this.lockPath);
-            continue;
-          }
-        } catch (lockError) {
-          if (!isNodeError(lockError, "ENOENT")) throw lockError;
+        const lockStat = await writerFile(this.lockPath);
+        if (lockStat && Date.now() - lockStat.mtimeMs > this.staleLockAgeMs) {
+          await unlink(this.lockPath);
           continue;
         }
-        if (Date.now() >= deadline) {
-          throw new StoreBusyError(`The protected B122 store is busy: ${this.filePath}`);
-        }
-        await delay(20);
+        await waitForWriter(deadline, this.filePath);
       }
     }
   }
 
-  private async releaseFileLock(lock: Awaited<ReturnType<typeof open>>): Promise<void> {
+  private async releaseFileLock(lock: Awaited<ReturnType<ProtectedJsonStore["acquireFileLock"]>>): Promise<void> {
     try {
-      await lock.close();
-    } finally {
       try {
-        await unlink(this.lockPath);
-      } catch (error) {
-        if (!isNodeError(error, "ENOENT")) throw error;
+        await lock.marker.close();
+      } finally {
+        try {
+          await unlink(this.lockPath);
+        } catch (error) {
+          if (!isNodeError(error, "ENOENT")) throw error;
+        }
       }
+    } finally {
+      lock.guard.close();
     }
   }
 
