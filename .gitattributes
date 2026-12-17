@@ -1,2 +1,22 @@
 *.pdf binary
 *.png binary
+
+# Reviewed documentation hashes and generated text must match on Windows and Linux.
+/docs/SXSY-B122-complete-key-specification-and-audit.md text eol=lf
+/docs/acceptance-gates.md text eol=lf
+/docs/adversarial-review.md text eol=lf
+/docs/historical-interview-notes-reconstructed.md text eol=lf
+/docs/templates/SXSY-B122-operator-technical-manual.template.md text eol=lf
+/packages/control-plane/src/command-catalog.ts text eol=lf
+/packages/protocol/generated/b122-control-map.json text eol=lf
+/scripts/build_b122_manual_pdf.py text eol=lf
+/scripts/generate_b122_documentation.py text eol=lf
+/docs/generated/SXSY-B122-65-chord-reference.md text eol=lf
+/docs/generated/SXSY-B122-documentation-manifest.json text eol=lf
+/docs/SXSY-B122-operator-technical-manual.md text eol=lf
+/docs/demo/SXSY-B122-safe-demo.json text eol=lf
+/docs/demo/SXSY-B122-safe-demo.svg text eol=lf
+/docs/demo/SXSY-B122-safe-demo.html text eol=lf
+/docs/demo/README.md text eol=lf
+/legends/printable/legend-manifest.json text eol=lf
+/legends/printable/individual/*.svg text eol=lf

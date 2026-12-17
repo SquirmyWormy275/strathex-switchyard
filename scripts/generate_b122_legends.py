@@ -197,11 +197,11 @@ def build_all(root: Path, template: Path) -> list[Path]:
         "sourceManifestSha256": hashlib.sha256(CONTROL_MAP.read_bytes()).hexdigest(),
         "physicalPositionStatus": "unassigned-within-bank",
         "controls": items,
-    }, indent=2) + "\n", encoding="utf-8")
+    }, indent=2) + "\n", encoding="utf-8", newline="\n")
     outputs = [manifest_path]
     for item in items:
         destination = legends / "individual" / f"{item['logicalId']}-{item['control'].lower().replace('_', '-')}.svg"
-        destination.write_text(individual_svg(item, PALETTES["ibm-blue"]), encoding="utf-8")
+        destination.write_text(individual_svg(item, PALETTES["ibm-blue"]), encoding="utf-8", newline="\n")
         outputs.append(destination)
     for palette_name, palette in PALETTES.items():
         destination = pdfs / f"SXSY-B122-legends-{palette_name}.pdf"
@@ -254,7 +254,8 @@ def make_legend_pdf(template: Path, destination: Path, items: Sequence[Mapping],
         "/Creator": "scripts/generate_b122_legends.py",
         "/Producer": "pypdf",
     })
-    writer.compress_identical_objects(remove_duplicates=True, remove_unreferenced=True)
+    # The pinned pypdf version defaults both duplicate and orphan removal to True.
+    writer.compress_identical_objects()
     with destination.open("wb") as stream:
         writer.write(stream)
 
