@@ -39,6 +39,10 @@ test("default composition reserves handoff_immediate for the exact provider rout
     { credentialProtector: new FakeUserSecretProtector() }
   );
 
+  // Both containment managers schedule a recovery read at construction. Check
+  // their initial state before the test can tear down the two journal files.
+  assert.deepEqual(await withProvider.components.containment.list(), []);
+  assert.deepEqual(await withoutProvider.components.containment.list(), []);
   assert.ok(withProvider.dependencies.adapters);
   assert.ok(withoutProvider.dependencies.adapters);
   assert.equal(withProvider.dependencies.adapters.get("handoff_immediate")?.id, "configured-provider-v1");
