@@ -106,6 +106,10 @@ test("a missing host is distinct from a broken runtime or contaminated marker", 
   assert.equal(await check(async () => { throw Object.assign(new Error("absent"), { code: "ENOENT" }); }), "host_unavailable");
   assert.equal(await check(async () => { throw new Error("timeout"); }), "probe_failed");
   assert.equal(await check(async () => ({ exitCode: 1, stdout: "", stderr: "bwrap: setting up uid map: Permission denied\n" })), "host_unavailable");
+  for (const reason of [
+    "bwrap: No permissions to create a new namespace, likely because the kernel does not allow non-privileged user namespaces.",
+    "bwrap: error writing to setgroups: Operation not permitted"
+  ]) assert.equal(await check(async () => ({ exitCode: 1, stdout: "", stderr: reason })), "host_unavailable");
   for (const result of [
     { exitCode: 0, stdout: marker, stderr: "warning" },
     { exitCode: 0, stdout: marker + marker, stderr: "" },
@@ -128,11 +132,20 @@ test("installed Bubblewrap runs the marker and independent read-only namespace c
     context.skip("Bubblewrap is absent or the host denied namespace creation");
     return;
   }
-  assert.equal(result, "marker_observed");
+  const { executable, args } = await diagnosticArgs(root);
+  if (result !== "marker_observed") {
+    // An unusable marker is a failure. Repeating the exact, fixed invocation
+    // once gives the operator a bounded error without changing the outcome.
+    const trace = spawnSync(executable, args, {
+      shell: false, env: { PATH: "/usr/bin:/bin" }, timeout: 10_000, maxBuffer: 4096, encoding: "utf8"
+    });
+    const reason = (trace.stderr ?? "").split("\n", 1)[0]!.slice(0, 200)
+      .replaceAll(root, "[fixture]").replace(/[^\x20-\x7e]/g, "?");
+    assert.fail("Bubblewrap " + result + ", repeat status " + trace.status + ", " + reason);
+  }
 
   // Test-only observations in separate short-lived namespaces with the same
   // arguments. Never infer a live sandbox or network filtering from a marker.
-  const { executable, args } = await diagnosticArgs(root);
   assert.deepEqual(args.slice(-2), ["/usr/bin/printf", marker]);
   const run = (command: string, ...parameters: string[]) => {
     const child = spawnSync(executable, [...args.slice(0, -2), command, ...parameters], {

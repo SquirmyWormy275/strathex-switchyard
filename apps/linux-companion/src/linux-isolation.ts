@@ -6,6 +6,13 @@ import type { BrokerOutcome, IsolationRequest, IsolationRuntime } from "../../..
 const fixedBubblewrapPath = "/usr/bin/bwrap";
 const successMarker = "sxsy-b122-linux-sandbox-ok\n";
 
+// Only recognize explicit kernel/host refusals. Failed exec or mount setup
+// for the payload must remain a failed diagnostic, even outside strict mode.
+function namespaceRefused(stderr: string): boolean {
+  return /^bwrap: No permissions to create (?:a )?new namespace\b/.test(stderr)
+    || /^bwrap: (?:Creating new namespace failed|setting up [ug]id map|error writing to setgroups): (?:Permission denied|Operation not permitted)\n?$/.test(stderr);
+}
+
 export interface BubblewrapProbeRequest { readonly executable: string; readonly args: readonly string[]; readonly timeoutMs: number; }
 export type BubblewrapProbeRunner = (request: BubblewrapProbeRequest) => Promise<Readonly<{ exitCode: number; stdout: string; stderr: string }>>;
 
@@ -67,7 +74,7 @@ export class LinuxBubblewrapIsolationRuntime implements IsolationRuntime {
     if (second !== first) return "target_rejected";
     try {
       const result = await this.runner({ executable: this.executable, args, timeoutMs: 10_000 });
-      if (result.exitCode !== 0 && !result.stdout && /^bwrap: (?:No permissions to create new namespace|(?:Creating new namespace failed|setting up [ug]id map): (?:Permission denied|Operation not permitted))\b/.test(result.stderr)) {
+      if (result.exitCode !== 0 && !result.stdout && namespaceRefused(result.stderr)) {
         return "host_unavailable";
       }
       return result.exitCode === 0 && !result.stderr && result.stdout === successMarker ? "marker_observed" : "probe_failed";
