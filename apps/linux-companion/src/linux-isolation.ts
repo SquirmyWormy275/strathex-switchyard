@@ -53,7 +53,7 @@ export class LinuxBubblewrapIsolationRuntime implements IsolationRuntime {
   }
 
   /** Host diagnostic only. This cannot produce a BrokerOutcome or a gate receipt. */
-  async probeCapability(repositoryRoot: string): Promise<"marker_observed" | "target_rejected" | "probe_failed" | "host_unavailable"> {
+  async probeCapability(repositoryRoot: string): Promise<"marker_observed" | "target_rejected" | "probe_failed" | "host_unavailable" | "loopback_denied"> {
     let first: string;
     try { first = await this.canonicalize(repositoryRoot); }
     catch { return "target_rejected"; }
@@ -74,6 +74,10 @@ export class LinuxBubblewrapIsolationRuntime implements IsolationRuntime {
     if (second !== first) return "target_rejected";
     try {
       const result = await this.runner({ executable: this.executable, args, timeoutMs: 10_000 });
+      if (result.exitCode === 1 && !result.stdout &&
+          /^bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted\n?$/.test(result.stderr)) {
+        return "loopback_denied";
+      }
       if (result.exitCode !== 0 && !result.stdout && namespaceRefused(result.stderr)) {
         return "host_unavailable";
       }

@@ -47,7 +47,11 @@ requested by `/usr/bin/printf` was missing inside the namespace. The probe now
 includes just that optional read-only ELF interpreter. A missing payload,
 unexpected stderr, timeout or altered marker fails the check. With strict
 mode off, a missing Bubblewrap executable or a known namespace policy refusal
-can skip the native case. A non-Linux run cannot supply native evidence.
+can skip the native case. A hosted Ubuntu 24.04 runner explicitly denied
+loopback setup (`RTM_NEWADDR: Operation not permitted`). This exact refusal
+is reported separately as a skipped native check and still fails in strict
+mode. Neither a skip nor a non-Linux run can supply native evidence. The
+test never changes host policy or retries with network sharing.
 
 The real-host test checks the exact marker, then substitutes fixed observation
 tools **in the test only**. Separate short-lived processes using the same

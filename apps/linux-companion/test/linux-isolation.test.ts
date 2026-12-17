@@ -110,7 +110,13 @@ test("a missing host is distinct from a broken runtime or contaminated marker", 
     "bwrap: No permissions to create a new namespace, likely because the kernel does not allow non-privileged user namespaces.",
     "bwrap: error writing to setgroups: Operation not permitted"
   ]) assert.equal(await check(async () => ({ exitCode: 1, stdout: "", stderr: reason })), "host_unavailable");
+  const denied = { exitCode: 1, stdout: "", stderr: "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted\n" };
+  assert.equal(await check(async () => denied), "loopback_denied");
   for (const result of [
+    { ...denied, exitCode: 0 },
+    { ...denied, stdout: marker },
+    { ...denied, stderr: denied.stderr + "unexpected failure" },
+    { ...denied, stderr: "bwrap: loopback: Failed RTM_NEWADDR: Invalid argument" },
     { exitCode: 0, stdout: marker, stderr: "warning" },
     { exitCode: 0, stdout: marker + marker, stderr: "" },
     { exitCode: 0, stdout: "", stderr: "" },
@@ -128,9 +134,9 @@ test("installed Bubblewrap runs the marker and independent read-only namespace c
   const source = join(root, "bound");
   await writeFile(source, "fixture", { flag: "wx" });
   const result = await new LinuxBubblewrapIsolationRuntime().probeCapability(root);
-  if (result === "host_unavailable" && process.env.SXSY_REQUIRE_BWRAP !== "1") {
-    context.skip("Bubblewrap is absent or the host denied namespace creation");
-    return;
+  if (process.env.SXSY_REQUIRE_BWRAP !== "1") {
+    if (result === "host_unavailable") return context.skip("Bubblewrap is absent or the host denied namespace creation");
+    if (result === "loopback_denied") return context.skip("The host denied Bubblewrap loopback setup (RTM_NEWADDR). No isolation evidence.");
   }
   const { executable, args } = await diagnosticArgs(root);
   if (result !== "marker_observed") {
